@@ -22,6 +22,8 @@ public class HardwareAssistant {
 
     // ------------------------------------------------------------------ 1. TOOL REGISTRY (allow-list)
     /** Each tool maps to a FIXED argv. The model can only choose a tool name, never supply arguments. */
+    static final boolean IS_WIN = System.getProperty("os.name").toLowerCase().startsWith("windows");
+
     enum Tool {
         CPU(false, "lscpu"),
         MEMORY(false, "free", "-b"),
@@ -29,11 +31,24 @@ public class HardwareAssistant {
         PCI(false, "lspci"),
         DMI_MEMORY(true, "dmidecode", "-t", "memory"),   // needs root
         BATTERY(false),                                    // pure file reads from /sys
-        OS(false);                                         // pure file reads from /etc, /proc
+        OS(false),                                         // pure file reads from /etc, /proc
+
+        // ---- Windows backend: FIXED read-only PowerShell queries (no user input is ever put in a script).
+        // Every script prints one record per line, fields separated by '|'.
+        WIN_CPU("Get-CimInstance Win32_Processor | ForEach-Object { ($_.Name,$_.NumberOfCores,$_.NumberOfLogicalProcessors,$_.MaxClockSpeed) -join '|' }"),
+        WIN_MEMORY("Get-CimInstance Win32_OperatingSystem | ForEach-Object { ($_.TotalVisibleMemorySize,$_.FreePhysicalMemory) -join '|' }"),
+        WIN_MEM_ARRAY("Get-CimInstance Win32_PhysicalMemoryArray | ForEach-Object { ($_.MemoryDevices,$_.MaxCapacity) -join '|' }"),
+        WIN_MEM_MODULES("Get-CimInstance Win32_PhysicalMemory | ForEach-Object { ($_.Capacity,$_.DeviceLocator,$_.Speed,$_.SMBIOSMemoryType) -join '|' }"),
+        WIN_DISKS("Get-PhysicalDisk | ForEach-Object { ($_.FriendlyName,$_.Size,$_.MediaType,$_.BusType) -join '|' }"),
+        WIN_GPU("Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }"),
+        WIN_OS("Get-CimInstance Win32_OperatingSystem | ForEach-Object { ($_.Caption,$_.Version,$_.OSArchitecture) -join '|' }"),
+        WIN_BATTERY("Get-CimInstance Win32_Battery | ForEach-Object { ($_.EstimatedChargeRemaining,$_.BatteryStatus) -join '|' }");
 
         final boolean needsRoot;
         final List<String> argv;
-        Tool(boolean needsRoot, String... argv) { this.needsRoot = needsRoot; this.argv = List.of(argv); }
+        final String ps;                                   // non-null for Windows tools
+        Tool(boolean needsRoot, String... argv) { this.needsRoot = needsRoot; this.argv = List.of(argv); this.ps = null; }
+        Tool(String ps) { this.needsRoot = false; this.argv = List.of("powershell"); this.ps = ps; }
     }
 
     /** Absolute binary locations we are willing to execute (also blocks PATH hijacking). */
@@ -50,6 +65,7 @@ public class HardwareAssistant {
         Result run(Tool tool) {
             try {
                 if (tool.argv.isEmpty()) return Result.fail("virtual tool");
+                if (tool.ps != null) return runPowerShell(tool);
                 String bin = resolve(tool.argv.get(0));
                 if (bin == null) return Result.fail("'" + tool.argv.get(0) + "' is not installed");
                 List<String> cmd = new ArrayList<>();
@@ -79,6 +95,23 @@ public class HardwareAssistant {
             } catch (Exception e) {
                 return Result.fail(e.getMessage());
             }
+        }
+        /** Windows: run a fixed script via -EncodedCommand (base64), so there is no quoting/injection surface. */
+        private Result runPowerShell(Tool tool) throws Exception {
+            String root = Optional.ofNullable(System.getenv("SystemRoot")).orElse("C:\\Windows");
+            Path ps = Paths.get(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (!Files.isExecutable(ps)) return Result.fail("PowerShell not found");
+            String b64 = Base64.getEncoder().encodeToString(tool.ps.getBytes(StandardCharsets.UTF_16LE));
+            ProcessBuilder pb = new ProcessBuilder(ps.toString(), "-NoProfile", "-NonInteractive", "-EncodedCommand", b64);
+            Process p = pb.start();
+            p.getOutputStream().close();
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            if (!p.waitFor(20, TimeUnit.SECONDS)) { p.destroyForcibly(); return Result.fail("timed out"); }
+            if (p.exitValue() != 0) {
+                String err = new String(p.getErrorStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+                return Result.fail(err.isEmpty() ? "exit " + p.exitValue() : err.split("\n")[0]);
+            }
+            return new Result(true, out.trim(), "");
         }
         private String resolve(String name) {
             for (String d : BIN_DIRS) { Path p = Paths.get(d + name); if (Files.isExecutable(p)) return p.toString(); }
@@ -176,6 +209,78 @@ public class HardwareAssistant {
         }
     }
 
+    // ------------------------------------------------------------------ 3b. WINDOWS PARSERS
+    /** Convert '|' separated PowerShell output into the SAME structures the Linux parsers return. */
+    static class WinParsers {
+        static List<String[]> rows(String text) {
+            List<String[]> r = new ArrayList<>();
+            for (String l : text.split("\\r?\\n")) if (!l.isBlank()) r.add(l.trim().split("\\|", -1));
+            return r;
+        }
+        static long num(String[] f, int i) { try { return Long.parseLong(f[i].trim()); } catch (Exception e) { return 0; } }
+
+        static Map<String, String> cpu(String text) {
+            List<String[]> r = rows(text); if (r.isEmpty()) return null;
+            String[] f = r.get(0); long cores = num(f, 1), logical = num(f, 2);
+            Map<String, String> m = new LinkedHashMap<>();
+            m.put("Model name", f[0].trim()); m.put("Core(s) per socket", String.valueOf(cores)); m.put("CPU(s)", String.valueOf(logical));
+            m.put("Thread(s) per core", cores == 0 ? "?" : String.valueOf(logical / cores));
+            m.put("CPU max MHz", String.valueOf(num(f, 3))); m.put("Architecture", System.getProperty("os.arch"));
+            return m;
+        }
+        static Map<String, Long> memory(String text) {
+            List<String[]> r = rows(text); if (r.isEmpty()) return null;
+            long total = num(r.get(0), 0) * 1024, free = num(r.get(0), 1) * 1024;     // values are in KB
+            Map<String, Long> m = new LinkedHashMap<>();
+            m.put("mem_total", total); m.put("mem_available", free); m.put("mem_used", total - free);
+            return m;
+        }
+        static String ddr(long code) {
+            return switch ((int) code) { case 20 -> "DDR"; case 21 -> "DDR2"; case 24 -> "DDR3"; case 26 -> "DDR4"; case 34 -> "DDR5";
+                case 29 -> "LPDDR3"; case 30 -> "LPDDR4"; case 35 -> "LPDDR5"; default -> "unknown"; };
+        }
+        static Map<String, Object> dmi(String arrayText, String modulesText) {
+            List<String[]> arr = rows(arrayText); if (arr.isEmpty()) return null;
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("slots", (int) num(arr.get(0), 0));
+            r.put("max_capacity_bytes", num(arr.get(0), 1) * 1024);                  // MaxCapacity is in KB
+            List<Map<String, Object>> mods = new ArrayList<>(); int populated = 0;
+            for (String[] f : rows(modulesText)) {
+                Map<String, Object> mm = new LinkedHashMap<>();
+                long cap = num(f, 0); if (cap > 0) populated++;
+                mm.put("size_bytes", cap); mm.put("locator", f.length > 1 ? f[1].trim() : "?");
+                mm.put("speed", f.length > 2 ? f[2].trim() : "?"); mm.put("type", ddr(num(f, 3)));
+                mods.add(mm);
+            }
+            r.put("populated", populated); r.put("modules", mods);
+            return r;
+        }
+        static List<Map<String, String>> disks(String text) {
+            List<Map<String, String>> out = new ArrayList<>();
+            for (String[] f : rows(text)) {
+                Map<String, String> m = new LinkedHashMap<>();
+                String media = f.length > 2 ? f[2].trim() : "", bus = f.length > 3 ? f[3].trim().toLowerCase() : "";
+                m.put("name", f[0].trim()); m.put("model", f[0].trim()); m.put("size", String.valueOf(num(f, 1)));
+                m.put("tran", bus);                                                  // nvme / sata / usb ...
+                m.put("rota", media.equalsIgnoreCase("SSD") ? "0" : media.equalsIgnoreCase("HDD") ? "1" : bus.equals("nvme") ? "0" : "?");
+                out.add(m);
+            }
+            return out;
+        }
+        static Map<String, String> os(String text) {
+            List<String[]> r = rows(text); if (r.isEmpty()) return null;
+            Map<String, String> m = new LinkedHashMap<>();
+            m.put("name", r.get(0)[0].trim()); m.put("kernel", "version " + r.get(0)[1].trim()); return m;
+        }
+        static Map<String, String> battery(String text) {
+            List<String[]> r = rows(text); if (r.isEmpty()) return null;
+            Map<String, String> m = new LinkedHashMap<>();
+            m.put("capacity", r.get(0)[0].trim());
+            m.put("status", switch ((int) num(r.get(0), 1)) { case 1 -> "Discharging"; case 2 -> "Charging / on AC"; case 3 -> "Fully charged"; default -> "unknown"; });
+            return m;
+        }
+    }
+
     // ------------------------------------------------------------------ 4. HARDWARE FACTS (collect + normalise)
     static class Facts {
         final SafeExecutor exec = new SafeExecutor();
@@ -185,7 +290,7 @@ public class HardwareAssistant {
         Object get(Tool t) {
             if (cache.containsKey(t)) return cache.get(t);
             Object v = null;
-            switch (t) {
+            if (IS_WIN) v = getWindows(t); else switch (t) {
                 case CPU -> { Result r = exec.run(t); if (r.ok) v = Parsers.keyValue(r.out); else errors.put(t, r.error); }
                 case MEMORY -> { Result r = exec.run(t); if (r.ok) v = Parsers.free(r.out); else errors.put(t, r.error); }
                 case DISKS -> { Result r = exec.run(t); if (r.ok) v = Parsers.lsblk(r.out); else errors.put(t, r.error); }
@@ -193,9 +298,26 @@ public class HardwareAssistant {
                 case DMI_MEMORY -> { Result r = exec.run(t); if (r.ok) v = Parsers.dmiMemory(r.out); else errors.put(t, r.error); }
                 case BATTERY -> v = battery();
                 case OS -> v = osInfo();
+                default -> { }
             }
             cache.put(t, v);
             return v;
+        }
+        private Object getWindows(Tool t) {
+            switch (t) {
+                case CPU: { Result r = exec.run(Tool.WIN_CPU); if (r.ok) return WinParsers.cpu(r.out); errors.put(t, r.error); return null; }
+                case MEMORY: { Result r = exec.run(Tool.WIN_MEMORY); if (r.ok) return WinParsers.memory(r.out); errors.put(t, r.error); return null; }
+                case DMI_MEMORY: {
+                    Result a = exec.run(Tool.WIN_MEM_ARRAY), m = exec.run(Tool.WIN_MEM_MODULES);
+                    if (a.ok && m.ok) return WinParsers.dmi(a.out, m.out);
+                    errors.put(t, a.ok ? m.error : a.error); return null;
+                }
+                case DISKS: { Result r = exec.run(Tool.WIN_DISKS); if (r.ok) return WinParsers.disks(r.out); errors.put(t, r.error); return null; }
+                case PCI: { Result r = exec.run(Tool.WIN_GPU); if (r.ok) return Arrays.stream(r.out.split("\\r?\\n")).map(String::trim).filter(x -> !x.isEmpty()).toList(); errors.put(t, r.error); return null; }
+                case OS: { Result r = exec.run(Tool.WIN_OS); if (r.ok) return WinParsers.os(r.out); errors.put(t, r.error); return null; }
+                case BATTERY: { Result r = exec.run(Tool.WIN_BATTERY); if (r.ok) return WinParsers.battery(r.out); errors.put(t, r.error); return null; }
+                default: return null;
+            }
         }
         String err(Tool t) { return errors.getOrDefault(t, "unavailable"); }
 
@@ -239,7 +361,7 @@ public class HardwareAssistant {
             else if (has(s, "cpu", "processor", "core", "thread", "clock")) t = Topic.CPU;
             else if (has(s, "ssd", "nvme", "hdd", "disk", "storage", "drive", "sata")) t = Topic.STORAGE;
             else if (has(s, "gpu", "graphics", "video card", "nvidia", "radeon", "intel graphics")) t = Topic.GPU;
-            else if (has(s, "os ", "distro", "kernel", "linux version", "operating system", "ubuntu", "fedora")) t = Topic.OS;
+            else if (has(s, "os ", "windows", "distro", "kernel", "linux version", "operating system", "ubuntu", "fedora")) t = Topic.OS;
             else if (has(s, "battery", "charge", "power")) t = Topic.BATTERY;
             // Follow-up handling: "and what about it?" / "how about the upgrade?" reuse the last topic.
             if (t == Topic.UNKNOWN && last != Topic.UNKNOWN && has(s, "it", "that", "more", "what about", "and ", "how about"))
@@ -320,7 +442,7 @@ public class HardwareAssistant {
                         else if ("0".equals(x.get("rota")) || "false".equals(x.get("rota"))) kind = "a SATA/other SSD";
                         else if ("1".equals(x.get("rota")) || "true".equals(x.get("rota"))) kind = "a spinning HDD";
                         else kind = "a disk (type unknown)";
-                        sb.append(String.format("/dev/%s is %s, %s%s.%n", name, kind, gb(Long.parseLong(x.getOrDefault("size", "0"))),
+                        sb.append(String.format((IS_WIN ? "%s" : "/dev/%s") + " is %s, %s%s.%n", name, kind, gb(Long.parseLong(x.getOrDefault("size", "0"))),
                                 x.get("model") == null || x.get("model").equals("null") ? "" : " (" + x.get("model").trim() + ")"));
                     }
                     return sb.toString().trim();
@@ -332,11 +454,11 @@ public class HardwareAssistant {
                 }
                 case OS: {
                     Map<String, String> m = (Map<String, String>) f.get(Tool.OS);
-                    return "OS: " + m.getOrDefault("name", "unknown") + ", kernel " + m.getOrDefault("kernel", "unknown") + ".";
+                    return m == null ? unknown("OS", Tool.OS) : "OS: " + m.getOrDefault("name", "unknown") + ", " + (IS_WIN ? "" : "kernel ") + m.getOrDefault("kernel", "unknown") + ".";
                 }
                 case BATTERY: {
                     Map<String, String> m = (Map<String, String>) f.get(Tool.BATTERY);
-                    if (m == null) return "No battery was found under /sys/class/power_supply (desktop, VM, or not exposed).";
+                    if (m == null) return "No battery was found (desktop, VM, or not exposed by the system).";
                     return "Battery at " + m.getOrDefault("capacity", "?") + "% (" + m.getOrDefault("status", "unknown") + ")"
                             + (m.containsKey("cycle_count") ? ", " + m.get("cycle_count") + " charge cycles" : "") + ".";
                 }
@@ -375,7 +497,7 @@ public class HardwareAssistant {
 
     // ------------------------------------------------------------------ 8. CLI
     public static void main(String[] args) throws IOException {
-        if (!System.getProperty("os.name").toLowerCase().contains("linux")) System.out.println("Warning: designed for Linux.");
+        System.out.println("Detected platform: " + (IS_WIN ? "Windows (PowerShell backend)" : "Linux (native tools backend)"));
         Facts facts = new Facts();
         Router router = new Router();
         Answerer answerer = new Answerer(facts);
